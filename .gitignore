@@ -1,0 +1,8 @@
+bilge-amd
+bilge-amd.new
+test_kernels
+*.o
+*.gguf
+*.safetensors
+__pycache__/
+.DS_Store

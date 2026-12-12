@@ -1,0 +1,122 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+SCRIPT_PATH="${BASH_SOURCE[0]}"
+if command -v readlink >/dev/null 2>&1; then
+    RESOLVED="$(readlink -f "$SCRIPT_PATH" 2>/dev/null || true)"
+    [[ -n "$RESOLVED" ]] && SCRIPT_PATH="$RESOLVED"
+fi
+SCRIPT_DIR="$(cd "$(dirname "$SCRIPT_PATH")" && pwd)"
+
+if [[ -n "${BILGE_BIN:-}" ]]; then
+    BIN="$BILGE_BIN"
+elif [[ -x "$SCRIPT_DIR/bilge-amd" ]]; then
+    BIN="$SCRIPT_DIR/bilge-amd"
+elif command -v bilge-amd >/dev/null 2>&1; then
+    BIN="$(command -v bilge-amd)"
+else
+    echo "error: bilge-amd binary not found. Run 'make' or 'make install' first." >&2
+    exit 1
+fi
+
+CONFIG_DIR="${XDG_CONFIG_HOME:-$HOME/.config}/bilge"
+MODEL_CFG="$CONFIG_DIR/model_path"
+
+cmd="${1:-chat}"
+case "$cmd" in
+    chat|run|serve|bench|set-model|-h|--help|help)
+        shift || true
+        ;;
+    *)
+        cmd="chat"
+        ;;
+esac
+
+if [[ "$cmd" == "set-model" ]]; then
+    if [[ $# -lt 1 ]]; then
+        echo "usage: bilge set-model /path/to/Bilge-9B.gguf (or hf_dir)" >&2
+        exit 1
+    fi
+    target="$1"
+    if [[ ! -e "$target" ]]; then
+        echo "error: path not found: $target" >&2
+        exit 1
+    fi
+    if command -v realpath >/dev/null 2>&1; then
+        target="$(realpath "$target")"
+    fi
+    mkdir -p "$CONFIG_DIR"
+    printf '%s\n' "$target" > "$MODEL_CFG"
+    echo "Default model saved to $MODEL_CFG:"
+    echo "  $target"
+    exit 0
+fi
+
+if [[ "$cmd" == "-h" || "$cmd" == "--help" || "$cmd" == "help" ]]; then
+    cat << 'USAGE'
+Usage:
+  bilge                                           Interactive chat TUI (defaults to --fast-q4)
+  bilge chat  [--exact|--turbo-q4] [-m <path>]    Interactive multi-turn chat TUI
+  bilge run   [--exact|--turbo-q4] [-p "..."]     Single completion
+  bilge serve [--exact|--turbo-q4] [--port 8080]  Web UI + OpenAI & Anthropic HTTP server
+  bilge bench [--exact|--turbo-q4] [-n 256]       Run prefill & decode benchmark + profiler
+  bilge set-model <path.gguf|hf_dir>              Save default model path
+USAGE
+    exit 0
+fi
+
+MODE_FLAG="--fast-q4"
+CLI_MODEL=""
+EXTRA_ARGS=()
+while [[ $# -gt 0 ]]; do
+    case "$1" in
+        --exact|--fast-q4|--turbo-q4|--q4|--q8|--bf16)
+            MODE_FLAG="$1"; shift ;;
+        -m|--model)
+            CLI_MODEL="$2"; shift 2 ;;
+        *)
+            EXTRA_ARGS+=("$1"); shift ;;
+    esac
+done
+
+resolve_model() {
+    if [[ -n "$CLI_MODEL" ]]; then
+        printf '%s' "$CLI_MODEL"
+    elif [[ -n "${BILGE_MODEL:-}" ]]; then
+        printf '%s' "$BILGE_MODEL"
+    elif [[ -f "$MODEL_CFG" ]]; then
+        head -n 1 "$MODEL_CFG" | tr -d '\r\n'
+    elif [[ -f "./Bilge-9B-base-Q4_K_M.gguf" ]]; then
+        printf '%s' "./Bilge-9B-base-Q4_K_M.gguf"
+    else
+        return 1
+    fi
+}
+
+MODEL="$(resolve_model)" || {
+    echo "error: model path not configured. Run 'bilge set-model <path>', set BILGE_MODEL, or pass -m <path>." >&2
+    exit 1
+}
+
+THREAD_ARGS=()
+if [[ -n "${BILGE_THREADS:-}" ]]; then
+    THREAD_ARGS=(-t "$BILGE_THREADS")
+fi
+
+case "$cmd" in
+    serve)
+        PORT="${BILGE_PORT:-8080}"
+        CTX="${BILGE_CTX:-8192}"
+        exec "$BIN" -m "$MODEL" --serve --prewarm "$MODE_FLAG" "${THREAD_ARGS[@]}" -c "$CTX" --host 127.0.0.1 --port "$PORT" "${EXTRA_ARGS[@]}"
+        ;;
+    chat)
+        CTX="${BILGE_CTX:-8192}"
+        exec "$BIN" -m "$MODEL" --chat --prewarm "$MODE_FLAG" "${THREAD_ARGS[@]}" -c "$CTX" -n 2048 --temp 0.6 --top-p 0.9 --rep-pen 1.1 "${EXTRA_ARGS[@]}"
+        ;;
+    bench)
+        exec "$BIN" -m "$MODEL" --prewarm "$MODE_FLAG" "${THREAD_ARGS[@]}" --profile -n 256 "${EXTRA_ARGS[@]}"
+        ;;
+    run)
+        exec "$BIN" -m "$MODEL" --prewarm "$MODE_FLAG" "${THREAD_ARGS[@]}" "${EXTRA_ARGS[@]}"
+        ;;
+esac
